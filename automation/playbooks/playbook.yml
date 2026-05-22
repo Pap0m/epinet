@@ -1,0 +1,158 @@
+---
+- name: Setup Raspberry Pi as an Isolated Erlang Access Point
+  hosts: all
+  become: yes
+  vars_files:
+    - ../group_vars/pi/vault.yml
+  vars:
+    app_dest_dir: "/opt/epinet"
+
+  tasks:
+
+    - name: Update apt cache and install networking tools + Erlang
+      apt:
+        name:
+          - hostapd
+          - dnsmasq
+          - erlang
+          - rebar3
+          - iw
+          - rsync
+        state: present
+        update_cache: yes
+
+    - name: Unmask hostapd service (Required on Debian/DietPi)
+      systemd:
+        name: hostapd
+        masked: no
+
+    - name: Configure static IP for wlan0 in network interfaces
+      blockinfile:
+        path: /etc/network/interfaces
+        block: |
+          allow-hotplug wlan0
+          iface wlan0 inet static
+              address 192.168.10.1
+              netmask 255.255.255.0
+              broadcast 192.168.10.255
+
+    - name: Deploy hostapd configuration
+      template:
+        src: templates/hostapd.conf.j2
+        dest: /etc/hostapd/hostapd.conf
+      notify: restart hostapd
+
+    - name: Point hostapd to its configuration file
+      lineinfile:
+        path: /etc/default/hostapd
+        regexp: '^#?DAEMON_CONF='
+        line: 'DAEMON_CONF="/etc/hostapd/hostapd.conf"'
+
+    - name: Deploy dnsmasq configuration
+      template:
+        src: templates/dnsmasq.conf.j2
+        dest: /etc/dnsmasq.conf
+      notify: restart dnsmasq
+
+    - name: Ensure wlan0 interface is up with the correct IP
+      shell: |
+        ip addr flush dev wlan0
+        ip addr add 192.168.10.1/24 dev wlan0
+        ip link set wlan0 up
+      failed_when: false
+
+    - name: Create application directory
+      file:
+        path: "{{ app_dest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Copy rebar.config to the Pi
+      copy:
+        src: ../../rebar.config
+        dest: "{{ app_dest_dir }}/rebar.config"
+        owner: root
+        group: root
+        mode: '0644'
+      register: copy_rebar
+
+    - name: Copy config directory (sys.config, vm.args) to the Pi
+      copy:
+        src: ../../config
+        dest: "{{ app_dest_dir }}/"
+        owner: root
+        group: root
+        mode: '0755'
+      ignore_errors: yes
+      register: copy_config
+
+    - name: Copy apps source directory to the Pi
+      copy:
+        src: ../../apps
+        dest: "{{ app_dest_dir }}/"
+        owner: root
+        group: root
+        mode: '0755'
+      register: copy_apps
+
+    - name: Build Erlang production release using rebar3
+      shell: "rebar3 as prod release"
+      args:
+        chdir: "{{ app_dest_dir }}"
+      when: copy_rebar.changed or copy_config.changed or copy_apps.changed
+      register: rebar_build
+      changed_when: "'Release successfully created' in rebar_build.stdout"
+
+    - name: Install systemd unit for epinet application
+      blockinfile:
+        path: /etc/systemd/system/epinet.service
+        create: yes
+        owner: root
+        group: root
+        mode: '0644'
+        block: |
+          [Unit]
+          Description=Epinet Erlang TCP Data Capture Daemon
+          After=network.target hostapd.service dnsmasq.service
+          Wants=hostapd.service dnsmasq.service
+
+          [Service]
+          Type=simple
+          WorkingDirectory={{ app_dest_dir }}
+          ExecStart={{ app_dest_dir }}/_build/prod/rel/epinet/bin/epinet foreground
+          Restart=always
+          RestartSec=5
+          SyslogIdentifier=epinet
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart epinet  
+
+    - name: Ensure services are started and enabled on boot
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+        daemon_reload: yes
+      loop:
+        - dnsmasq
+        - hostapd
+        - epinet
+
+  handlers:
+    - name: restart hostapd
+      systemd:
+        name: hostapd
+        state: restarted
+
+    - name: restart dnsmasq
+      systemd:
+        name: dnsmasq
+        state: restarted
+
+    - name: restart epinet
+      systemd:
+        name: epinet
+        state: restarted
